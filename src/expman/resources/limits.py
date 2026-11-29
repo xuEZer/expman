@@ -221,8 +221,10 @@ def _scope(unit: str, limit_kb: float) -> MemoryLimit | None:
     return MemoryLimit(prefix, None, limit_kb, "systemd")
 
 
-def memory_limit(unit: str, estimate_kb: float) -> MemoryLimit:
-    """Create a direct cap or request a scope; never claim unverified protection."""
+def memory_limit(
+    unit: str, estimate_kb: float, allow_scope: bool = True
+) -> MemoryLimit:
+    """Try a kernel cap and retain the requested budget for process-tree monitoring."""
     requested = cap_kb(estimate_kb)
     directory = _direct(unit, requested)
     if directory is not None:
@@ -232,10 +234,10 @@ def memory_limit(unit: str, estimate_kb: float) -> MemoryLimit:
             and cap_matches_request(memory_cap_kb(directory), requested)
         )
         return MemoryLimit((), directory, requested, "cgroup", verified=verified)
-    scope = _scope(unit, requested)
+    scope = _scope(unit, requested) if allow_scope else None
     if scope is not None:
         return scope
-    return MemoryLimit((), None, 0.0, "none")
+    return MemoryLimit((), None, requested, "process_tree")
 
 
 def join(directory: Path, pid: int) -> bool:

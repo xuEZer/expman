@@ -38,10 +38,9 @@ def _admits(workers, host, expected_kb):
 
     Every running worker is charged for the gap between what it holds now and
     its reservation, so a launch cannot spend memory that attempts already in
-    flight are still going to ask for. Its cgroup ceiling sits above that
-    reservation: the ceiling ends an attempt that overshoots rather than being
-    capacity a plan may spend twice, and a worker seen to exceed its own
-    reservation is charged for the peak it reached.
+    flight are still going to ask for. The per-attempt limit includes a margin
+    above the reservation. A worker seen to exceed its reservation is charged
+    for the peak it reached.
     """
     return devices.fits_reserve(host, expected_kb + _host_growth(workers))
 

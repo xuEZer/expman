@@ -22,12 +22,11 @@ from expman.resources.limits import (
     own_cgroup,
     usage,
 )
+from expman.resources.process_tree import tree_rss_kb
 from expman.scheduling.ipc import worker_channel
 from expman.settings import set as configure
 from expman.settings import settings
 from expman.storage.base import PickleSerializer, read_record, run_lock
-
-PROC_STATUS = Path("/proc/self/status")
 
 
 class IpcRecorder:
@@ -38,30 +37,10 @@ class IpcRecorder:
         self.channel.send({"type": "event", "event": event})
 
 
-def _own_usage():
-    """This process's resident size and high-water mark, in kilobytes.
-
-    Used when the attempt has no cgroup of its own. The enclosing group also
-    holds the scheduler and every attempt it has ever started, so reading it
-    would charge this one attempt for all of them.
-    """
-    values = {}
-    try:
-        for line in PROC_STATUS.read_text().splitlines():
-            key, _, value = line.partition(":")
-            if key in ("VmRSS", "VmHWM"):
-                values[key] = float(value.split()[0])
-    except (OSError, ValueError, IndexError):
-        return None
-    if "VmRSS" not in values or "VmHWM" not in values:
-        return None
-    return values["VmRSS"], values["VmHWM"]
-
-
 def _resource_snapshot(directory):
     unit = os.environ.get("EXPMAN_CGROUP_UNIT")
     directory = attempt_cgroup(directory, unit)
-    host = None if directory is None else usage(directory)
+    host = usage(directory)
     source = "cgroup"
     diagnostic = None
     actual_cap = memory_cap_kb(directory)
@@ -70,19 +49,21 @@ def _resource_snapshot(directory):
     except ValueError:
         requested_cap = 0.0
     verified = host is not None and cap_matches_request(actual_cap, requested_cap)
-    if host is None:
-        diagnostic = (
-            "independent cgroup counters unreadable"
-            if directory is not None
-            else "no independent attempt memory cgroup"
-        )
-        host = _own_usage()
-        source = "proc" if host is not None else "unavailable"
-        directory = None
-        if host is None:
-            diagnostic += "; process RSS/HWM unavailable"
-    elif not verified and requested_cap > 0:
-        diagnostic = "kernel memory limit is missing, unlimited, or exceeds the request"
+    if not verified:
+        if directory is None:
+            diagnostic = "no independent attempt memory cgroup"
+        elif host is None:
+            diagnostic = "independent cgroup counters unreadable"
+        else:
+            diagnostic = (
+                "kernel memory limit is missing, unlimited, or exceeds the request"
+            )
+        rss = tree_rss_kb(os.getpid())
+        # The scheduler retains the largest simultaneous tree sample across reports.
+        host = (rss, rss) if rss is not None else None
+        source = "process_tree" if rss is not None else "unavailable"
+        if rss is None:
+            diagnostic += "; process tree RSS unavailable"
     return {
         "timestamp": monotonic(),
         "host_current_kb": None if host is None else host[0],
@@ -144,13 +125,7 @@ def _watch_parent():
     os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
-def main():
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    threading.Thread(target=_watch_parent, daemon=True).start()
-    root = Path(sys.argv[1])
-    channel = worker_channel(os.environ["EXPMAN_IPC_FD"])
-    metadata = read_record(root / "bootstrap.pkl", PickleSerializer())
-    configure(**metadata["settings"])
+def _run_attempt(root, metadata, channel):
     try:
         server_pid = mps.verify_client()
     except Exception as error:
@@ -172,15 +147,8 @@ def main():
                     "error_message": str(error),
                 }
             )
-        return
+        return None
     channel.send({"type": "mps_ready", "server": server_pid, "pid": os.getpid()})
-    resource_stopped = threading.Event()
-    resource_thread = threading.Thread(
-        target=_report_resources,
-        args=(channel, resource_stopped, settings.poll_interval),
-        daemon=True,
-    )
-    resource_thread.start()
     sys.path[:] = metadata["sys_path"]
     script = metadata["main_script"]
     if script is not None:
@@ -207,46 +175,63 @@ def main():
         _resume=True,
     )
     recorder = IpcRecorder(channel)
-    try:
-        with run_lock(experiment.output_dir):
-            stage_index = payload["stage_index"]
-            try:
-                result = experiment.run_stage(
-                    stage_index, attempt=payload["stage_attempt"], recorder=recorder
-                )
-            except BaseException as error:
-                result = StageResult(
-                    experiment.run_id,
-                    stage_index,
-                    payload["stage_attempt"],
-                    Status.FAILED if isinstance(error, Exception) else Status.CANCELLED,
-                    0.0,
-                    type(error).__qualname__,
-                    _error_message(error),
-                )
-            completed = (
-                None
-                if result.status.value != "succeeded"
-                else experiment._store.completed((stage_index,), metadata_only=True)
+    with run_lock(experiment.output_dir):
+        stage_index = payload["stage_index"]
+        try:
+            result = experiment.run_stage(
+                stage_index, attempt=payload["stage_attempt"], recorder=recorder
             )
+        except BaseException as error:
+            result = StageResult(
+                experiment.run_id,
+                stage_index,
+                payload["stage_attempt"],
+                Status.FAILED if isinstance(error, Exception) else Status.CANCELLED,
+                0.0,
+                type(error).__qualname__,
+                _error_message(error),
+            )
+        completed = (
+            None
+            if result.status.value != "succeeded"
+            else experiment._store.completed((stage_index,), metadata_only=True)
+        )
+    return {
+        "type": "finished",
+        "result": result,
+        "stage": stage_index,
+        "dependencies": None
+        if completed is None
+        else completed.get("config_dependencies"),
+        "reused": bool(completed is not None and completed.get("shared_reused", False)),
+    }
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    threading.Thread(target=_watch_parent, daemon=True).start()
+    root = Path(sys.argv[1])
+    channel = worker_channel(os.environ["EXPMAN_IPC_FD"])
+    channel.send({"type": "worker_started"})
+    metadata = read_record(root / "bootstrap.pkl", PickleSerializer())
+    configure(**metadata["settings"])
+    resource_stopped = threading.Event()
+    resource_thread = threading.Thread(
+        target=_report_resources,
+        args=(channel, resource_stopped, settings.poll_interval),
+        daemon=True,
+    )
+    resource_thread.start()
+    try:
+        finished = _run_attempt(root, metadata, channel)
     finally:
         resource_stopped.set()
         resource_thread.join()
+    if finished is None:
+        return
     with suppress(OSError):
-        channel.send(
-            {
-                "type": "finished",
-                "result": result,
-                "stage": stage_index,
-                "dependencies": None
-                if completed is None
-                else completed.get("config_dependencies"),
-                "reused": bool(
-                    completed is not None and completed.get("shared_reused", False)
-                ),
-            }
-        )
-        # Keep the CUDA context visible until the scheduler has sampled this GPU.
+        # The final host sample precedes the result. Keep CUDA alive for its last sample.
+        channel.send(finished)
         channel.socket.recv(1)
 
 

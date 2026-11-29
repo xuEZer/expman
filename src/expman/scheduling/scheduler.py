@@ -8,6 +8,7 @@ import sys
 import warnings
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter, sleep, time
@@ -21,6 +22,7 @@ from expman.core.experiment import StageResult
 from expman.estimation.memory_model import PeakCeiling
 from expman.resources import gpu_memory
 from expman.resources.mps import MpsService
+from expman.resources.process_tree import kill_descendants
 from expman.scheduling._planning import pack_candidates
 from expman.scheduling._prefixes import PrefixReclaimer
 from expman.scheduling._process import (
@@ -58,6 +60,7 @@ class GpuScheduler:
         # Re-read the worker environment at the start of each execution session.
         self._environment = environment.overlay()
         self.mps = MpsService()
+        self._allow_systemd_scope = True
         self._mps_capacity: dict[int, _MpsCapacity] = {}
         self.workers = {}
         self.last_tick = perf_counter()
@@ -239,7 +242,7 @@ class GpuScheduler:
         Shedding resolves over-commitment between attempts sharing a machine.
         With one attempt running there is nothing to distribute: ending it
         discards a cold start no other attempt is competing with, while that
-        worker's own cgroup and MPS client limit govern it. A
+        worker's own host budget and MPS client limit govern it. A
         shortage with one worker therefore pauses launches and keeps the attempt.
 
         The host check is admission's own arithmetic with nothing new to place:
@@ -582,15 +585,13 @@ class GpuScheduler:
             # The unit is unique per attempt: systemd unloads a finished scope
             # asynchronously, and a retry must not collide with the previous one.
             unit = f"expman-{run_id[:12]}-{stage_index}-{stage_attempt}"
-            limit = limits.memory_limit(unit, host_reserve)
+            limit = limits.memory_limit(unit, host_reserve, self._allow_systemd_scope)
             env["EXPMAN_CGROUP_UNIT"] = unit
             env["EXPMAN_HOST_LIMIT_KB"] = str(limit.cap_kb)
             if limit.cgroup is not None:
                 env["EXPMAN_CGROUP"] = str(limit.cgroup)
-            elif limit.mechanism == "none":
-                # No cgroup of its own: the attempt inherits this process's, whose
-                # counters cover the whole session. An empty value tells it to
-                # report its own high-water mark instead.
+            elif limit.mechanism == "process_tree":
+                # The inherited group's counters include unrelated attempts.
                 env["EXPMAN_CGROUP"] = ""
             else:
                 # A systemd scope is not proof that a memory controller enforces
@@ -627,8 +628,11 @@ class GpuScheduler:
                 and limit.cgroup is not None
                 and not limits.join(limit.cgroup, process.pid)
             ):
-                raise RuntimeError(
-                    f"could not move worker {process.pid} into {limit.cgroup}"
+                # The child checks its actual membership on every sample.
+                with suppress(OSError):
+                    limit.cgroup.rmdir()
+                limit = replace(
+                    limit, cgroup=None, mechanism="process_tree", verified=False
                 )
             now = perf_counter()
             self.workers[run_id] = Worker(
@@ -640,6 +644,7 @@ class GpuScheduler:
                 stage_index=stage_index,
                 stage_attempt=stage_attempt,
                 channel=Channel(parent_socket),
+                awaiting_scope_start=limit.mechanism == "systemd",
                 host_reserve_kb=host_reserve,
                 gpu_reserve_kb=gpu_reserve,
                 gpu_cap_kb=applied_gpu_kb,
@@ -665,7 +670,7 @@ class GpuScheduler:
                     f" MPS 请求上限 {cap_mib}M"
                 ),
             )
-        except BaseException:
+        except BaseException as error:
             if child_socket is not None:
                 child_socket.close()
             if parent_socket is not None:
@@ -678,6 +683,19 @@ class GpuScheduler:
             with batch._state_lock:
                 batch.state.rollback_start(run_id, stage_index)
             batch._save()
+            if (
+                limit is not None
+                and limit.mechanism == "systemd"
+                and isinstance(error, (FileNotFoundError, PermissionError))
+                and error.filename == limit.command[0]
+            ):
+                self._allow_systemd_scope = False
+                self._note(
+                    "finish",
+                    run_id=run_id,
+                    detail=f"systemd scope 启动失败，任务已回队。{error}",
+                )
+                return False
             raise
         return True
 
@@ -692,8 +710,18 @@ class GpuScheduler:
         worker = self.workers[run_id]
         self._account()
         finished = perf_counter()
-        if cancelled and worker.process.poll() is None:
+        if cancelled:
             self._read_workers((worker,))
+        tree_interrupted = cancelled == "MemoryLimit"
+        if tree_interrupted and worker.finished is not None:
+            # The final report won the race. The normal final GPU sample releases it.
+            return
+        if cancelled and worker.process.poll() is None:
+            if tree_interrupted:
+                # Stop new forks while finding detached helpers and quiescing CUDA.
+                with suppress(ProcessLookupError):
+                    os.killpg(worker.process.pid, signal.SIGSTOP)
+                kill_descendants(worker.process.pid)
             if worker.mps_client is not None:
                 self.mps.terminate_client(*worker.mps_client)
         _kill_group(worker.process)  # Also reap experiment-owned helper processes.
@@ -701,7 +729,23 @@ class GpuScheduler:
         _close_stdin(worker.process)
         self._read_workers((worker,))
         device = worker.device
-        if worker.mps_slots_full or worker.mps_registration_error is not None:
+        retry_reason = None
+        if (
+            cancelled is None
+            and worker.awaiting_scope_start
+            and worker.process.returncode > 0
+        ):
+            # systemd-run exited before the worker started. Future launches still
+            # try the direct cgroup path, then fall back without invoking this wrapper.
+            self._allow_systemd_scope = False
+            retry_reason = "systemd scope 未能启动 worker，任务已回队"
+        elif worker.mps_slots_full:
+            retry_reason = "MPS 客户端名额已满（CUDA 808），任务已回队"
+        elif worker.mps_registration_error is not None:
+            retry_reason = (
+                f"MPS 注册检查失败，任务已回队。{worker.mps_registration_error}"
+            )
+        if retry_reason is not None:
             with self.batch._state_lock:
                 self._release_worker(run_id, worker)
                 # Keep this startup's attempt number and log. No Stage ran.
@@ -712,11 +756,7 @@ class GpuScheduler:
                     stage_index=worker.stage_index,
                     stage_attempt=worker.stage_attempt,
                     device=device,
-                    detail=(
-                        "MPS 客户端名额已满（CUDA 808），任务已回队"
-                        if worker.mps_slots_full
-                        else f"MPS 注册检查失败，任务已回队。{worker.mps_registration_error}"
-                    ),
+                    detail=retry_reason,
                 )
                 self.batch._save()
             return
@@ -741,8 +781,14 @@ class GpuScheduler:
         cuda_out_of_memory = devices.cuda_out_of_memory(
             result.error_type, result.error_message
         )
-        gpu_capped = cuda_out_of_memory and result.status is not Status.SUCCEEDED
-        if cancelled is not None or gpu_capped:
+        gpu_capped = (
+            cuda_out_of_memory
+            and result.status is not Status.SUCCEEDED
+            and not tree_interrupted
+        )
+        if tree_interrupted:
+            capped = True
+        elif cancelled is not None or gpu_capped:
             capped = False
         host_retry_floor = None
         if capped and result.status is not Status.SUCCEEDED:
@@ -751,7 +797,9 @@ class GpuScheduler:
             # carries the peak it reached as a lower bound for that estimate. An
             # attempt that finished its work inside a throttled limit still counts
             # as done; the raised estimate only affects the attempts after it.
-            if worker.limit is not None and worker.limit.capped:
+            if tree_interrupted and worker.limit is not None:
+                host_retry_floor = worker.limit.cap_kb
+            elif worker.limit is not None and worker.limit.capped:
                 # A kernel OOM can precede the worker's first usage sample.
                 host_retry_floor = worker.host_limit_kb or worker.limit.cap_kb
             result = replace(
@@ -842,7 +890,9 @@ class GpuScheduler:
             while self.batch.state.queue or self.workers:
                 self._read_workers(self.workers.values())
                 for run_id, worker in list(self.workers.items()):
-                    if worker.process.poll() is not None:
+                    if worker.tree_limit_exceeded and worker.finished is None:
+                        self._finish(run_id, cancelled="MemoryLimit")
+                    elif worker.process.poll() is not None:
                         self._finish(run_id)
                 if not self.batch.state.queue and not self.workers:
                     break

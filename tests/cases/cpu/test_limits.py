@@ -71,12 +71,10 @@ def test_hybrid_prefers_real_v1_memory_controller_and_rejects_shared_group(
     monkeypatch.setenv("EXPMAN_HOST_LIMIT_KB", "16384")
     assert limits.own_cgroup() == shared
     assert _worker._resource_cgroup() is None
-    with (
-        patch.object(_worker, "_own_usage", return_value=(3993208.0, 3993208.0)),
-    ):
+    with patch.object(_worker, "tree_rss_kb", return_value=3993208.0):
         snapshot = _worker._resource_snapshot(_worker._resource_cgroup())
     assert snapshot["host_current_kb"] == 3993208.0
-    assert snapshot["host_usage_source"] == "proc"
+    assert snapshot["host_usage_source"] == "process_tree"
     assert snapshot["host_limit_verified"] is False
     assert snapshot["host_limit_kb"] is None
     assert snapshot["cgroup"] is None
@@ -96,7 +94,8 @@ def test_v1_dedicated_group_is_measured_and_limit_verified(monkeypatch, tmp_path
     monkeypatch.delenv("EXPMAN_CGROUP", raising=False)
     assert _worker._resource_cgroup() == group
     (group / "memory.failcnt").write_text("2")
-    snapshot = _worker._resource_snapshot(group)
+    with patch.object(_worker, "tree_rss_kb", side_effect=AssertionError):
+        snapshot = _worker._resource_snapshot(group)
     assert limits.refused(snapshot["memory_events"])
     assert snapshot["host_current_kb"] == 4
     assert snapshot["host_peak_kb"] == 8
@@ -136,15 +135,16 @@ def test_v1_systemd_requests_legacy_memory_limit(tmp_path):
     assert not cap.capped
 
 
-def test_memory_limit_without_working_mechanism_is_uncapped():
+def test_missing_cgroup_keeps_requested_limit_for_process_tree():
     with (
         patch.object(limits, "_direct", return_value=None) as direct,
         patch.object(limits, "_scope", return_value=None),
     ):
         cap = limits.memory_limit("expman-test", 2048 * 1024)
     assert direct.call_args.args[1] == limits.cap_kb(2048 * 1024)
+    assert cap.cap_kb == limits.cap_kb(2048 * 1024)
     assert not cap.capped
-    assert cap.mechanism == "none"
+    assert cap.mechanism == "process_tree"
 
 
 def test_direct_group_is_verified_from_actual_counter_and_limit(tmp_path):
@@ -155,12 +155,12 @@ def test_direct_group_is_verified_from_actual_counter_and_limit(tmp_path):
     assert cap.cap_kb == pytest.approx(110 * 1024)
 
 
-def test_an_attempt_without_its_own_cgroup_reports_process_usage(monkeypatch):
+def test_an_attempt_without_its_own_cgroup_reports_tree_usage(monkeypatch):
     monkeypatch.setenv("EXPMAN_CGROUP", "")
     snapshot = _worker._resource_snapshot(_worker._resource_cgroup())
     assert snapshot["host_current_kb"] > 0
     assert snapshot["host_peak_kb"] >= snapshot["host_current_kb"]
-    assert snapshot["host_usage_source"] == "proc"
+    assert snapshot["host_usage_source"] == "process_tree"
     assert snapshot["cgroup"] is None
     assert snapshot["memory_events"] == {}
 
@@ -194,20 +194,18 @@ def test_old_v2_kernel_without_memory_peak_keeps_observed_high_water(tmp_path):
     assert limits.usage(group) == (2, 4)
 
 
-def test_unreadable_cgroup_falls_back_to_process_with_diagnostics(
-    monkeypatch, tmp_path
-):
+def test_unreadable_cgroup_falls_back_to_tree_with_diagnostics(monkeypatch, tmp_path):
     group = memory_group(tmp_path / "expman-test")
     monkeypatch.setenv("EXPMAN_CGROUP_UNIT", "expman-test")
     monkeypatch.setenv("EXPMAN_HOST_LIMIT_KB", "16")
     with (
         patch.object(_worker, "usage", return_value=None),
-        patch.object(_worker, "_own_usage", return_value=(123.0, 456.0)),
+        patch.object(_worker, "tree_rss_kb", return_value=123.0),
     ):
         snapshot = _worker._resource_snapshot(group)
     assert snapshot["host_current_kb"] == 123
-    assert snapshot["host_peak_kb"] == 456
-    assert snapshot["host_usage_source"] == "proc"
+    assert snapshot["host_peak_kb"] == 123
+    assert snapshot["host_usage_source"] == "process_tree"
     assert snapshot["host_usage_error"]
     assert not snapshot["host_limit_verified"]
 
@@ -221,6 +219,7 @@ def test_unlimited_group_is_explicitly_not_capped(
     monkeypatch.setenv("EXPMAN_HOST_LIMIT_KB", "16")
     snapshot = _worker._resource_snapshot(group)
     assert snapshot["host_limit_kb"] == 0
+    assert snapshot["host_usage_source"] == "process_tree"
     assert not snapshot["host_limit_verified"]
 
 
@@ -230,13 +229,12 @@ def test_larger_than_requested_limit_is_not_claimed_as_enforced(monkeypatch, tmp
     monkeypatch.setenv("EXPMAN_HOST_LIMIT_KB", "16")
     snapshot = _worker._resource_snapshot(group)
     assert snapshot["host_limit_kb"] == 1024
+    assert snapshot["host_usage_source"] == "process_tree"
     assert not snapshot["host_limit_verified"]
 
 
 def test_no_readable_accounting_is_reported_as_unavailable():
-    with (
-        patch.object(_worker, "_own_usage", return_value=None),
-    ):
+    with patch.object(_worker, "tree_rss_kb", return_value=None):
         snapshot = _worker._resource_snapshot(None)
     assert snapshot["host_current_kb"] is None
     assert snapshot["host_peak_kb"] is None

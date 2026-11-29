@@ -168,7 +168,9 @@ def no_host_memory_limit(monkeypatch):
     """Exercise scheduler decisions with real workers and no per-worker cgroup."""
     monkeypatch.setattr(
         "expman.resources.limits.memory_limit",
-        lambda unit, estimate: MemoryLimit((), None, 0, "none"),
+        lambda unit, estimate, allow_scope: MemoryLimit(
+            (), None, cap_kb(estimate), "process_tree"
+        ),
     )
 
 
@@ -186,6 +188,8 @@ def _worker(**fields):
         "gpu_cap_kb": float("inf"),
         "mps_slots_full": False,
         "mps_registration_error": None,
+        "tree_limit_exceeded": False,
+        "awaiting_scope_start": False,
         "finished": None,
         "limit": None,
     }
@@ -287,7 +291,7 @@ class TestGpuScheduling:
         )
         monkeypatch.setattr(
             "expman.resources.limits.memory_limit",
-            Mock(return_value=MemoryLimit((), None, 1024, "none")),
+            Mock(return_value=MemoryLimit((), None, 1024, "process_tree")),
         )
         monkeypatch.setattr(
             subprocess,
@@ -966,7 +970,7 @@ class TestGpuScheduling:
             {
                 "host_current_kb": 20.0,
                 "host_peak_kb": 30.0,
-                "host_usage_source": "proc",
+                "host_usage_source": "process_tree",
                 "host_usage_error": "per-attempt memory controller unavailable",
                 "host_limit_kb": None,
                 "host_limit_verified": False,
@@ -975,7 +979,7 @@ class TestGpuScheduling:
         )
         assert worker.resident_kb == 20.0
         assert worker.peak_kb == 30.0
-        assert worker.host_usage_source == "proc"
+        assert worker.host_usage_source == "process_tree"
         assert not worker.limit.capped
         assert worker.limit.cap_kb == 100.0
 
@@ -1178,8 +1182,8 @@ class TestGpuScheduling:
     def test_host_pressure_does_not_shed_the_only_running_attempt(self, tmp_path):
         # Shedding distributes a shared host between attempts. With one attempt
         # there is nothing to distribute, and ending it discards work no other
-        # attempt is competing with while the worker's cgroup is what bounds
-        # the host. A shortage with one worker pauses launches instead.
+        # attempt is competing with. Its per-attempt budget is enforced separately.
+        # A shortage with one worker pauses launches instead.
         batch = make_batch(tmp_path, count=1, devices=[0], delay=0)
         scheduler = GpuScheduler(batch)
         short = HostMemory(1000, 5, 0, 0)
@@ -1276,6 +1280,59 @@ class TestGpuScheduling:
         with patch.object(scheduler, "_finish") as finish:
             scheduler._relieve(Memory([0]).sample(), Host().sample())
         finish.assert_not_called()
+
+    def test_tree_overage_preserves_a_completion_already_in_flight(self, tmp_path):
+        batch = make_batch(tmp_path, count=1)
+        scheduler = GpuScheduler(batch)
+        run = batch.experiments[0]
+        channel = Mock()
+        result = StageResult(run.run_id, 0, 1, Status.SUCCEEDED, 0.1)
+        channel.drain.return_value = [{"type": "finished", "result": result}]
+        worker = Worker(
+            Mock(),
+            run,
+            0,
+            "GPU-0",
+            perf_counter(),
+            channel=channel,
+            tree_limit_exceeded=True,
+        )
+        scheduler.workers[run.run_id] = worker
+        with patch("expman.scheduling.scheduler._kill_group") as kill:
+            scheduler._finish(run.run_id, cancelled="MemoryLimit")
+        kill.assert_not_called()
+        assert worker.finished is result
+        assert scheduler.workers[run.run_id] is worker
+
+    @pytest.mark.simulated_gpu
+    def test_refused_scope_then_tree_overage_requeues_without_stage_failures(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "retries", 0)
+        monkeypatch.setattr(settings, "host_peak_kb_default", 1024)
+        requests = []
+
+        def memory_limit(unit, estimate, allow_scope):
+            requests.append((estimate, allow_scope))
+            if allow_scope:
+                return MemoryLimit(("/bin/false",), None, cap_kb(estimate), "systemd")
+            budget = cap_kb(estimate) if len(requests) == 2 else 4 * 1024**2
+            return MemoryLimit((), None, budget, "process_tree")
+
+        monkeypatch.setattr("expman.resources.limits.memory_limit", memory_limit)
+        batch = make_batch(tmp_path, count=1, devices=[0], delay=0.5)
+        (result,) = batch.run()
+        assert [attempt.error_type for attempt in result.attempts] == [
+            "MemoryLimit",
+            None,
+        ]
+        assert result.status is Status.SUCCEEDED
+        cancelled, succeeded = batch.state.stage_history
+        assert (cancelled["attempt"], succeeded["attempt"]) == (2, 3)
+        assert cancelled["capped"] and cancelled["status"] == Status.CANCELLED.value
+        assert cancelled["peak_kb"] > cancelled["host_retry_floor_kb"] == cap_kb(1024)
+        assert [scope for _, scope in requests] == [True, False, False]
+        assert requests[-1][0] > cancelled["peak_kb"]
 
     def test_gpu_sampling_shares_one_pid_table_per_active_card(self, tmp_path):
         batch = make_batch(tmp_path, count=4, devices=[0, 1, 2])

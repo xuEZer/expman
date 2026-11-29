@@ -99,13 +99,15 @@ CLI 以当前工作目录作为实验项目根目录。如果该目录有 `pypro
 
 ## 调度器如何使用 GPU 和主机内存
 
-单个 run 按阶段推进，多个 run 可以并发，不同阶段尝试可落在不同卡上。一次尝试用 GPU UUID 绑定一张可见卡，业务代码可使用 `cuda:0`。worker 向调度器上报已核验的 MPS 客户端 PID 和自己的主机内存采样。批次调度器按 GPU UUID 将客户端分组，每轮对有活跃客户端的卡各执行一次 `nvidia-smi --query-compute-apps`，按 PID 读取同卡各 worker 的当前显存用量。缺少有效读数时，当前用量记为未知，历史峰值保留本次尝试已采到的最大值。阶段结束后，worker 保持 CUDA 上下文，直到调度器完成这张卡的最后一次阶段采样再退出。[MPS 客户端核验](src/expman/resources/mps.py) · [主机 cgroup](src/expman/resources/limits.py) · [进程显存采样](src/expman/resources/gpu_memory.py)
+单个 run 按阶段推进，多个 run 可以并发，不同阶段尝试可落在不同卡上。一次尝试用 GPU UUID 绑定一张可见卡，业务代码可使用 `cuda:0`。worker 向调度器上报已核验的 MPS 客户端 PID 和本次尝试的主机内存采样。批次调度器按 GPU UUID 将客户端分组，每轮对有活跃客户端的卡各执行一次 `nvidia-smi --query-compute-apps`，按 PID 读取同卡各 worker 的当前显存用量。缺少有效读数时，当前用量记为未知，历史峰值保留本次尝试已采到的最大值。阶段结束后，worker 保持 CUDA 上下文，直到调度器完成这张卡的最后一次阶段采样再退出。[MPS 客户端核验](src/expman/resources/mps.py) · [进程显存采样](src/expman/resources/gpu_memory.py)
+
+主机内存优先从已核验硬上限的独立 cgroup 读取。无法核验时，worker 采样自身及后代进程的当前 RSS，累加为本轮总量，取历次总量的最大值作为采样峰值。共享内存页可能重复计入总量。调度器收到超过本次分配额的采样时，按主机内存超限终止仍在运行的尝试并重新估价入队。快照分别记录请求额度、用量和已核验的内核硬上限。[主机 cgroup](src/expman/resources/limits.py) · [worker 采样](src/expman/scheduling/_worker.py)
 
 | 调度时的问题 | 对应源码 |
 |---|---|
 | 哪些就绪任务进入候选？ | `StageWork` 按截至当前阶段的配置依赖和 seed 分组，跳过已有 worker 在运行的组，其余每组至多选一个代表。同一阶段先取重试任务，再取首次尝试的任务，两者各自保持就绪队列顺序。每阶段最多选 `candidates_per_stage` 个候选，再按阶段编号轮流取一个送入装箱。[阶段工作量](src/expman/scheduling/_stages.py) |
 | 现在还能放多少作业？ | 主进程读取 `/proc/meminfo` 和 NVIDIA 设备读数，扣除主机保留量及活跃 worker 尚未使用的预算。冷启动时采用配置中的主机和 GPU 初始峰值预算，默认均为 1 GiB。资源不足时暂缓派发，压力持续时按规则减载。[设备采样](src/expman/resources/devices.py) · [容量计算](src/expman/scheduling/_resource.py) |
-| 哪些作业放在哪张卡？ | `pack_candidates` 按估计峰值为候选预留主机内存和显存，每放置一个候选还占用目标卡的一个 MPS 客户端名额。已派发的 worker 从启动到进程回收一直占用名额。`mps_clients_per_gpu` 为正整数时，同卡尚未回收的 worker 数还受该硬上限约束。每考虑一个候选，保留代价最低的若干可行方案。主机剩余预算除以本轮派发前的主机预算，每张卡的剩余显存预算除以该卡物理显存总量。将这些比例分别平方后相加，即为方案代价。worker 的主机内存和显存硬上限分别取对应预估峰值 × `capacity_factor`（默认 1.10），显存上限还受所选卡的物理容量限制。主机 cgroup 不能核验时可回退到进程用量采样，快照分别记录实际用量、预算和已核验的上限。[装箱逻辑](src/expman/scheduling/_planning.py) |
+| 哪些作业放在哪张卡？ | `pack_candidates` 按估计峰值为候选预留主机内存和显存，每放置一个候选还占用目标卡的一个 MPS 客户端名额。已派发的 worker 从启动到进程回收一直占用名额。`mps_clients_per_gpu` 为正整数时，同卡尚未回收的 worker 数还受该硬上限约束。每考虑一个候选，保留代价最低的若干可行方案。主机剩余预算除以本轮派发前的主机预算，每张卡的剩余显存预算除以该卡物理显存总量。将这些比例分别平方后相加，即为方案代价。worker 的主机内存和显存分配额分别取对应预估峰值 × `capacity_factor`（默认 1.10），显存上限还受所选卡的物理容量限制。[装箱逻辑](src/expman/scheduling/_planning.py) |
 | worker 报了什么？下一步如何处理？ | Worker 封装进程、IPC 消息和资源读数。普通失败按该 Stage 的重试预算处理。CUDA OOM 或主机限额终止用作需求下界，下一次重新估价。调度退出时回收 worker 进程组。[Worker](src/expman/scheduling/_process.py) · [调度循环](src/expman/scheduling/scheduler.py) |
 
 `mps_clients_per_gpu` 默认为 `0`，由批次按 GPU 学习本次运行可用的并发数。某个 worker 在 MPS 启动时收到 CUDA 808，调度器记录设备与拒绝原因，将任务放回队列，保留其业务重试次数。这次启动的耗时和内存用量均跳过阶段模型采样。

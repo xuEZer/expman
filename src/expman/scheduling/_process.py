@@ -46,6 +46,7 @@ class Worker:
     mps_client: tuple[int, int] | None = None
     mps_slots_full: bool = False
     mps_registration_error: str | None = None
+    awaiting_scope_start: bool = False
 
     expected: StageDuration | None = None
     area: float = 0.0
@@ -69,6 +70,7 @@ class Worker:
     dependencies: list | None = None
     reused: bool = False
     cap_hit: bool = False
+    tree_limit_exceeded: bool = False
 
     @property
     def gpu_limit_verified(self) -> bool:
@@ -82,7 +84,9 @@ class Worker:
             if not isinstance(message, dict):
                 continue
             kind = message.get("type")
-            if kind == "event":
+            if kind == "worker_started":
+                self.awaiting_scope_start = False
+            elif kind == "event":
                 event = message["event"]
                 if isinstance(event, (ExecutionEvent, ProgressEvent)):
                     self._observe_progress(event)
@@ -165,6 +169,13 @@ class Worker:
         if _memory_value(current) and _memory_value(peak):
             self.resident_kb = current
             self.peak_kb = max(self.peak_kb, current, peak)
+            if (
+                message.get("host_usage_source") == "process_tree"
+                and self.limit is not None
+                and 0 < self.limit.cap_kb < current
+            ):
+                # Retain the crossing even if the next queued sample is smaller.
+                self.tree_limit_exceeded = True
         for name in ("host_usage_source", "host_usage_error"):
             value = message.get(name)
             if value is None or isinstance(value, str):

@@ -475,16 +475,18 @@ def test_host_caps_only_display_verified_enforcement(
     worker = scheduler.workers[run_id]
     worker.limit = SimpleNamespace(cap_kb=8 * GIB, verified=verified, capped=verified)
     worker.host_limit_kb = observed
-    worker.host_usage_source = "proc"
-    worker.host_usage_error = "cgroup usage unavailable"
+    source = "cgroup" if verified else "process_tree"
+    diagnostic = None if verified else "cgroup usage unavailable"
+    worker.host_usage_source = source
+    worker.host_usage_error = diagnostic
 
     host = build_snapshot(batch)["workers"][0]["host"]
 
     assert host["cap_kb"] == displayed
     assert host["requested_cap_kb"] == 8 * GIB
     assert host["capped"] is (displayed is not None)
-    assert host["usage_source"] == "proc"
-    assert host["usage_error"] == "cgroup usage unavailable"
+    assert host["usage_source"] == source
+    assert host["usage_error"] == diagnostic
 
 
 @POSIX
