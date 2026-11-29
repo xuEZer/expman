@@ -215,6 +215,49 @@ def test_an_axis_can_target_a_field_supplied_by_defaults(load):
     ]
 
 
+def test_grid_selects_defaults_before_validating_axes_in_declaration_order(load):
+    runs = load(
+        "defaults: original\nepochs: 5\ngrid: {lr: [0.01, 0.02], defaults: [A, B]}",
+        {
+            "configs/original.yaml": "old_value: true",
+            "configs/A.yaml": "model: a\nlr: 0.1\nepochs: 10",
+            "configs/B.yaml": "model: b\nlr: 0.2\nepochs: 20",
+        },
+    )
+    assert runs == [
+        {"model": model, "lr": lr, "epochs": 5}
+        for lr in (0.01, 0.02)
+        for model in ("a", "b")
+    ]
+
+
+def test_grid_combines_root_and_nested_defaults_and_deduplicates(load):
+    runs = load(
+        "grid: {defaults: [A, B], model: {defaults: [small, copy, large]}}",
+        {
+            "configs/A.yaml": "seed: 1\nmodel: {dropout: 0.1}",
+            "configs/B.yaml": "seed: 2\nmodel: {dropout: 0.2}",
+            "configs/model/small.yaml": "width: 32",
+            "configs/model/copy.yaml": "width: 32",
+            "configs/model/large.yaml": "width: 64",
+        },
+    )
+    assert runs == [
+        {"seed": seed, "model": {"dropout": dropout, "width": width}}
+        for seed, dropout in ((1, 0.1), (2, 0.2))
+        for width in (32, 64)
+    ]
+
+
+def test_grid_reports_the_selected_defaults_that_lacks_an_axis(load):
+    with pytest.raises(ConfigError, match=r"grid\.lr") as raised:
+        load(
+            "grid: {defaults: [A, B], lr: [0.01]}",
+            {"configs/A.yaml": "lr: 0.1", "configs/B.yaml": "epochs: 10"},
+        )
+    assert "B" in str(raised.value)
+
+
 def test_a_scan_axis_overrides_a_field_supplied_by_defaults(load):
     runs = load(
         "model: {defaults: a}\nscan:\n  model: {depth: [2, 8]}\n",
@@ -241,6 +284,8 @@ def test_only_the_root_control_keys_are_control_keys(load):
         "grid: {}",
         "a: 0\ngrid: {a: []}",
         "a: 0\ngrid: {a: {nested: [1]}}",
+        "grid: {defaults: {typo: [A]}}",
+        "model: 7\ngrid: {model: {defaults: [A]}}",
         "scan: {a: 1}",
         "combines: []",
         "combines: [{a: 1}, 2]",
