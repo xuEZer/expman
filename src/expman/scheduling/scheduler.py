@@ -7,7 +7,7 @@ import subprocess
 import sys
 import warnings
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -50,6 +50,13 @@ class _MpsCapacity:
     probe_after: float
 
 
+@dataclass
+class _WorkerStop:
+    reason: str
+    stopped_at: float
+    mps: Future[None] | None = None
+
+
 class GpuScheduler:
     def __init__(self, batch):
         if os.name != "posix":
@@ -63,6 +70,9 @@ class GpuScheduler:
         self._allow_systemd_scope = True
         self._mps_capacity: dict[int, _MpsCapacity] = {}
         self.workers = {}
+        self._mps_cleanup = ThreadPoolExecutor(thread_name_prefix="expman-mps-stop")
+        # Workers keep their reservations and MPS slots until reaped.
+        self._stopping: dict[str, _WorkerStop] = {}
         self.last_tick = perf_counter()
         # The ETA slot forecast uses host peaks from measured final Stages.
         self.stages = StageWork(batch)
@@ -143,8 +153,12 @@ class GpuScheduler:
     def _sample_gpu_memory(self, queries: ThreadPoolExecutor) -> None:
         """Share one process table per active GPU across its verified MPS clients."""
         clients: dict[str, list[tuple[int, Worker]]] = defaultdict(list)
-        for worker in self.workers.values():
-            if worker.uuid is not None and worker.mps_client is not None:
+        for run_id, worker in self.workers.items():
+            if (
+                run_id not in self._stopping
+                and worker.uuid is not None
+                and worker.mps_client is not None
+            ):
                 clients[worker.uuid].append((worker.mps_client[1], worker))
 
         for workers, readings in zip(
@@ -165,9 +179,11 @@ class GpuScheduler:
 
     def _account(self):
         now = perf_counter()
-        for worker in self.workers.values():
+        for run_id, worker in self.workers.items():
             count = sum(item.device == worker.device for item in self.workers.values())
-            worker.area += (now - max(self.last_tick, worker.started)) * count
+            stop = self._stopping.get(run_id)
+            end = now if stop is None else stop.stopped_at
+            worker.area += max(0.0, end - max(self.last_tick, worker.started)) * count
             if limits.refused(worker.memory_events):
                 worker.cap_hit = True
         self.last_tick = now
@@ -251,7 +267,11 @@ class GpuScheduler:
         host's is looked for on each card in turn. One attempt per shedding,
         and none while a previous one is still being released.
         """
-        if len(self.workers) < 2 or perf_counter() < self._relief_until:
+        if (
+            self._stopping
+            or len(self.workers) < 2
+            or perf_counter() < self._relief_until
+        ):
             return
         if host is None or not _admits(self.workers, host, 0.0):
             kind, device = "host", None
@@ -325,7 +345,7 @@ class GpuScheduler:
                 else f"设备 {device} 显存不足以兑现已分配的配额，撤销最新的尝试"
             ),
         )
-        self._finish(run_id, cancelled="MemoryPressure")
+        self._stop_workers([run_id], "MemoryPressure")
 
     def _launch_plan(self, memory, host):
         """Choose a bounded multi-resource packing plan for this scheduler tick."""
@@ -700,30 +720,68 @@ class GpuScheduler:
         return True
 
     def _release_worker(self, run_id, worker):
+        stop = self._stopping.pop(run_id, None)
+        if stop is not None and stop.mps is not None:
+            stop.mps.cancel()
         self.batch.state.release(run_id)
         self.batch.live.running_info.pop(run_id, None)
         del self.workers[run_id]
         if worker.channel is not None:
             worker.channel.socket.close()
 
+    def _stop_workers(self, run_ids, reason):
+        """Freeze this wave before doing any descendant or MPS cleanup."""
+        candidates = [
+            (rid, self.workers[rid]) for rid in run_ids if rid not in self._stopping
+        ]
+        self._read_workers(worker for _, worker in candidates)
+        frozen = []
+        for run_id, worker in candidates:
+            if worker.finished is not None:
+                continue  # Its final GPU sample and normal exit still follow.
+            self._stopping[run_id] = _WorkerStop(reason, perf_counter())
+            if worker.process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(worker.process.pid, signal.SIGSTOP)
+                frozen.append((run_id, worker))
+        for run_id, worker in frozen:
+            if reason == "MemoryLimit":
+                kill_descendants(worker.process.pid)
+            if worker.mps_client is None:
+                _kill_group(worker.process)
+            else:
+                self._stopping[run_id].mps = self._mps_cleanup.submit(
+                    self.mps.terminate_client, *worker.mps_client
+                )
+
+    def _collect_workers(self):
+        """Collect exited attempts and finish each MPS stop as soon as it is ready."""
+        self._read_workers(self.workers.values())
+        self._stop_workers(
+            [
+                rid
+                for rid, w in self.workers.items()
+                if w.tree_limit_exceeded and w.finished is None
+            ],
+            "MemoryLimit",
+        )
+        for run_id, stop in self._stopping.items():
+            if stop.mps is not None and stop.mps.done():
+                stop.mps.result()
+                _kill_group(self.workers[run_id].process)
+                stop.mps = None
+        for run_id, worker in list(self.workers.items()):
+            if worker.process.poll() is not None:
+                self._finish(run_id)
+
     def _finish(self, run_id, *, cancelled=None):
         worker = self.workers[run_id]
         self._account()
-        finished = perf_counter()
-        if cancelled:
-            self._read_workers((worker,))
+        stop = self._stopping.get(run_id)
+        if stop is not None:
+            cancelled = stop.reason
+        finished = stop.stopped_at if stop else perf_counter()
         tree_interrupted = cancelled == "MemoryLimit"
-        if tree_interrupted and worker.finished is not None:
-            # The final report won the race. The normal final GPU sample releases it.
-            return
-        if cancelled and worker.process.poll() is None:
-            if tree_interrupted:
-                # Stop new forks while finding detached helpers and quiescing CUDA.
-                with suppress(ProcessLookupError):
-                    os.killpg(worker.process.pid, signal.SIGSTOP)
-                kill_descendants(worker.process.pid)
-            if worker.mps_client is not None:
-                self.mps.terminate_client(*worker.mps_client)
         _kill_group(worker.process)  # Also reap experiment-owned helper processes.
         worker.process.wait()
         _close_stdin(worker.process)
@@ -762,11 +820,9 @@ class GpuScheduler:
             return
 
         duration = max(0.0, finished - worker.started)
-        # The dashboard places each attempt on the Batch's effective clock,
-        # which already excludes the gaps between run invocations.  The
-        # attempt ends "now" on that clock, so its span needs no clock
-        # alignment: start is simply the end minus the measured duration.
-        span_end = self.batch.elapsed_seconds
+        # Place the span on the batch clock, excluding time spent waiting for
+        # MPS cleanup after an attempt was frozen.
+        span_end = max(0.0, self.batch.elapsed_seconds - (perf_counter() - finished))
         span_start = max(0.0, span_end - duration)
         capped, peak_kb = self._cap_report(worker)
         result = worker.finished or StageResult(
@@ -888,12 +944,7 @@ class GpuScheduler:
         try:
             self.prefixes.reclaim_saved()
             while self.batch.state.queue or self.workers:
-                self._read_workers(self.workers.values())
-                for run_id, worker in list(self.workers.items()):
-                    if worker.tree_limit_exceeded and worker.finished is None:
-                        self._finish(run_id, cancelled="MemoryLimit")
-                    elif worker.process.poll() is not None:
-                        self._finish(run_id)
+                self._collect_workers()
                 if not self.batch.state.queue and not self.workers:
                     break
                 self._sample_gpu_memory(queries)
@@ -926,4 +977,5 @@ class GpuScheduler:
             raise
         finally:
             queries.shutdown()
+            self._mps_cleanup.shutdown(cancel_futures=True)
             self.mps.close()

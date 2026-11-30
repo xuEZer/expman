@@ -76,6 +76,18 @@ class Worker:
     def gpu_limit_verified(self) -> bool:
         return self.mps_client is not None
 
+    def has_exited(self) -> bool:
+        """Let the dashboard check liveness without reaping the scheduler's child."""
+        if self.process.returncode is not None:
+            return True
+        try:
+            status = os.waitid(
+                os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+            )
+        except ChildProcessError:
+            return True
+        return status is not None
+
     def read_messages(self, recorder: Recorder) -> None:
         """Consume worker IPC without querying its process or cgroup."""
         if self.channel is None:

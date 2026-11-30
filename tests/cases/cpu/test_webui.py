@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -112,11 +113,11 @@ def seed_finished_first(batch, *, duration=2.0):
     return batch
 
 
-def live_worker(batch, run_id, *, device=0, elapsed=30.0):
+def live_worker(batch, run_id, *, device=0, elapsed=30.0, process=None):
     """Install one running attempt with the readings a scheduler tick would leave."""
     experiment = next(item for item in batch.experiments if item.run_id == run_id)
     batch._scheduler.workers[run_id] = Worker(
-        process=Mock(),
+        process=process if process is not None else Mock(),
         experiment=experiment,
         device=device,
         uuid=f"GPU-test-{device}",
@@ -133,6 +134,8 @@ def live_worker(batch, run_id, *, device=0, elapsed=30.0):
         gpu_used_kb=2 * GIB,
         gpu_process_peak_kb=3 * GIB,
     )
+    if process is None:
+        batch._scheduler.workers[run_id].has_exited = Mock(return_value=False)
     batch.state.active_gpu[run_id] = device
     batch.live.device_memory = {
         device: {
@@ -507,6 +510,20 @@ def test_unavailable_worker_usage_does_not_become_zero_in_the_host_total(tmp_pat
     assert snapshot["resources"]["host"]["expman_actual_kb"] is None
     assert snapshot["resources"]["host"]["other_kb"] is None
     assert snapshot["resources"]["host"]["expman_budget_kb"] == 8 * GIB
+
+
+@POSIX
+def test_snapshot_drops_an_exited_workers_last_sample_before_reaping(tmp_path):
+    batch = make_batch(tmp_path, count=1)
+    GpuScheduler(batch)
+    with subprocess.Popen(["/bin/false"]) as process:
+        live_worker(batch, batch.experiments[0].run_id, process=process)
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        snapshot = build_snapshot(batch)
+        assert snapshot["workers"] == []
+        assert snapshot["resources"]["host"]["expman_actual_kb"] == 0
+        assert snapshot["schedule"]["running_runs"] == 0
+        assert process.wait() == 1
 
 
 @POSIX

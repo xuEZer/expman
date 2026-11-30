@@ -25,8 +25,8 @@ class LocalQuantileEstimator:
     ``encoding`` supplies one row per encoded run and ``indices`` maps a run id to
     its row. With only a few samples the Stage-wide observations are safer than a
     spurious feature split. Once enough samples exist, only the closest
-    configurations participate. In either case the returned value is an empirical
-    order statistic, bounded by the largest finite adjusted sample.
+    configurations participate. A sample marked as a lower bound can only
+    raise the estimate from measured peaks or the cold-start default.
     """
 
     encoding: Encoding
@@ -36,9 +36,10 @@ class LocalQuantileEstimator:
     margin: float = field(default_factory=lambda: settings.peak_bump_margin)
     include_zero: bool = False
     observations: list[tuple[int, float]] = field(default_factory=list)
+    _baseline_samples: list[tuple[int, float]] = field(default_factory=list, init=False)
     floors: dict = field(default_factory=dict)
 
-    def record(self, run_id, value, *, capped=False):
+    def record(self, run_id, value, *, capped=False, lower_bound_only=False):
         """Add one finite observation, applying one bounded cap retry bump."""
         row = self.indices.get(run_id)
         if row is None or not isinstance(value, (int, float)):
@@ -47,7 +48,10 @@ class LocalQuantileEstimator:
         if not isfinite(value) or value < 0 or (value == 0 and not self.include_zero):
             return
         adjusted = value * self.margin if capped else value
-        self.observations.append((row, adjusted))
+        sample = (row, adjusted)
+        self.observations.append(sample)
+        if not lower_bound_only:
+            self._baseline_samples.append(sample)
         if capped:
             self.floors[run_id] = max(self.floors.get(run_id, 0.0), adjusted)
 
@@ -56,14 +60,15 @@ class LocalQuantileEstimator:
         rows = self.encoding.rows
         return variable_distance(self.encoding, rows[left], rows[right])
 
-    def _nearby(self, row):
-        if len(self.observations) < settings.local_min_samples:
-            return [value for _, value in self.observations]
-        closest = sorted(
-            self.observations,
-            key=lambda item: self._distance(row, item[0]),
-        )[: settings.local_neighbors]
-        return [value for _, value in closest]
+    def _nearby_quantile(self, row, observations):
+        if len(observations) >= settings.local_min_samples:
+            observations = sorted(
+                observations, key=lambda item: self._distance(row, item[0])
+            )[: settings.local_neighbors]
+        ordered = sorted(value for _, value in observations)
+        # Higher order statistic: never interpolate below the selected sample.
+        position = max(0, min(len(ordered) - 1, ceil(self.quantile * len(ordered)) - 1))
+        return ordered[position]
 
     def estimate(self, run_id):
         """Return a finite conservative local estimate for ``run_id``."""
@@ -71,11 +76,17 @@ class LocalQuantileEstimator:
         index = self.indices.get(run_id)
         if index is None or not self.observations:
             return max(self.default, floor)
-        values = sorted(self._nearby(index))
-        # Higher order statistic: never interpolate below a sample when the
-        # requested percentile falls between two observations.
-        position = max(0, min(len(values) - 1, ceil(self.quantile * len(values)) - 1))
-        return max(values[position], floor)
+        estimate = self._nearby_quantile(index, self.observations)
+        if len(self._baseline_samples) < len(self.observations):
+            # Select complete neighbors independently: repeated low cutoffs must
+            # not displace a measured peak, even for identical configurations.
+            baseline = (
+                self._nearby_quantile(index, self._baseline_samples)
+                if self._baseline_samples
+                else self.default
+            )
+            estimate = max(estimate, baseline)
+        return max(estimate, floor)
 
 
 @dataclass

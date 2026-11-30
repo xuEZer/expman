@@ -4,7 +4,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from importlib import import_module
 from pathlib import Path
 from time import monotonic, perf_counter, sleep
@@ -1277,9 +1277,9 @@ class TestGpuScheduling:
     def test_sampling_above_cap_does_not_kill_an_mps_client(self, tmp_path):
         scheduler = GpuScheduler(make_batch(tmp_path, count=1))
         scheduler.workers["owner"] = _worker(gpu_used_kb=2048, gpu_cap_kb=1024)
-        with patch.object(scheduler, "_finish") as finish:
+        with patch.object(scheduler, "_stop_workers") as stop:
             scheduler._relieve(Memory([0]).sample(), Host().sample())
-        finish.assert_not_called()
+        stop.assert_not_called()
 
     def test_tree_overage_preserves_a_completion_already_in_flight(self, tmp_path):
         batch = make_batch(tmp_path, count=1)
@@ -1299,10 +1299,66 @@ class TestGpuScheduling:
         )
         scheduler.workers[run.run_id] = worker
         with patch("expman.scheduling.scheduler._kill_group") as kill:
-            scheduler._finish(run.run_id, cancelled="MemoryLimit")
+            scheduler._stop_workers([run.run_id], "MemoryLimit")
         kill.assert_not_called()
         assert worker.finished is result
         assert scheduler.workers[run.run_id] is worker
+
+    def test_simultaneous_overages_freeze_together_and_reap_independently(
+        self, tmp_path
+    ):
+        batch = make_batch(tmp_path, count=2)
+        scheduler = GpuScheduler(batch)
+        first, second = (run.run_id for run in batch.experiments)
+        requests = {}
+        frozen = []
+        for pid, rid in enumerate((first, second), 101):
+            attempt = batch.state.start(rid, 0, 0)
+            process = Mock(pid=pid, returncode=None)
+            process.poll.side_effect = lambda p=process: p.returncode
+            scheduler.workers[rid] = Worker(
+                process,
+                batch.by_id[rid],
+                0,
+                "GPU-0",
+                perf_counter(),
+                stage_attempt=attempt,
+                mps_client=(1, pid),
+                tree_limit_exceeded=True,
+                limit=MemoryLimit((), None, 1024.0, "process_tree"),
+                peak_kb=2000.0,
+            )
+
+        def quiesce(command, server, pid):
+            assert frozen == [101, 102]  # Both were stopped before any MPS request.
+            requests[pid] = Mock(spec=Future)
+            requests[pid].done.return_value = False
+            return requests[pid]
+
+        def freeze(pid, sig):
+            assert sig == signal.SIGSTOP
+            frozen.append(pid)
+
+        def kill(process):
+            process.returncode = -signal.SIGKILL
+
+        with (
+            patch("expman.scheduling.scheduler.os.killpg", side_effect=freeze),
+            patch("expman.scheduling.scheduler.kill_descendants"),
+            patch("expman.scheduling.scheduler._kill_group", side_effect=kill),
+            patch.object(scheduler._mps_cleanup, "submit", side_effect=quiesce),
+        ):
+            scheduler._collect_workers()
+            assert set(requests) == {101, 102}
+            requests[102].done.return_value = True
+            scheduler._collect_workers()
+            assert set(scheduler.workers) == {first}
+            assert list(batch.state.queue) == [second]
+            requests[101].done.return_value = True
+            scheduler._collect_workers()
+        assert not scheduler.workers
+        assert [row["run_id"] for row in batch.state.stage_history] == [second, first]
+        assert all(row["capped"] for row in batch.state.stage_history)
 
     @pytest.mark.simulated_gpu
     def test_refused_scope_then_tree_overage_requeues_without_stage_failures(
@@ -1397,6 +1453,26 @@ class TestGpuScheduling:
         )
         scheduler = GpuScheduler(batch)
         assert scheduler.stages.peak(rid, 0, "gpu_process_peak_kb", 8192) == 8192
+
+    def test_interrupted_host_samples_do_not_price_the_next_training_run(
+        self, tmp_path
+    ):
+        batch = make_batch(tmp_path, count=2)
+        first, second = (run.run_id for run in batch.experiments)
+        history = batch.state.stage_history
+        for status in ("cancelled", "failed"):
+            history.append(
+                dict(run_id=first, stage=0, status=status, peak_kb=57.93 * 1024)
+            )
+        stages = GpuScheduler(batch).stages
+        default = settings.host_peak_kb_default
+        assert stages.peak(second, 0, "peak_kb", default) == default
+        # A real completed small Stage can lower the estimate.
+        history.append(
+            dict(run_id=first, stage=0, status="succeeded", peak_kb=128 * 1024)
+        )
+        stages.invalidate(0)
+        assert stages.peak(second, 0, "peak_kb", default) == 128 * 1024
 
     def test_an_unbacked_device_reservation_sheds_the_newest_attempt(self, tmp_path):
         # Admission re-reads the cards on every tick, so a process that claims
@@ -1571,7 +1647,7 @@ class TestGpuScheduling:
 
         assert len(pressure_readings) == 2
         oldest, newest = pressure_readings[0]
-        assert pressure_readings[1] == (oldest,)
+        assert oldest in pressure_readings[1]  # The victim may still be quiescing.
         assert release.exists()
         warned = any("meminfo unavailable" in str(w.message) for w in recwarn)
         assert warned == query_fails

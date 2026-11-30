@@ -82,13 +82,15 @@ class StageWork:
                     groups[group] = (run_id, stage_index)
         return groups, set(active)
 
-    def completion(self):
+    def completion(self, active=None):
         """Return (completed, total, running, queued) counts per Stage.
 
         Runs sharing a group contribute once. Completed groups take precedence
         over running groups, and running groups over queued groups.
         """
         state = self.batch.state
+        if active is None:
+            active = state.active_gpu
         queued = set(state.queue)
         completed = self._completed_groups()
         result = {}
@@ -98,7 +100,7 @@ class StageWork:
                 group = self.group(run_id, index)
                 groups.add(group)
                 if state.stage_progress.get(run_id) == index:
-                    if run_id in state.active_gpu:
+                    if run_id in active:
                         running.add(group)
                     elif run_id in queued:
                         pending.add(group)
@@ -142,28 +144,24 @@ class StageWork:
                 default,
                 include_zero=False,
             )
+            host = field == "peak_kb"
+            cap_key = "capped" if host else "gpu_capped"
+            floor_key = "host_retry_floor_kb" if host else "gpu_retry_floor_kb"
             for entry in self.batch.state.stage_history:
                 if entry.get("stage") != stage_index or entry.get("reused"):
                     continue
+                capped = bool(entry.get(cap_key))
+                completed = entry.get("status") == Status.SUCCEEDED.value
+                if not capped and not completed:
+                    continue  # An interrupted Stage may have only sampled startup.
                 value = entry.get(field)
-                if field == "peak_kb" and entry.get("capped"):
-                    value = max(value or 0.0, entry.get("host_retry_floor_kb") or 0.0)
-                elif field == "gpu_process_peak_kb":
-                    if entry.get("gpu_capped"):
-                        value = max(
-                            value or 0.0, entry.get("gpu_retry_floor_kb") or 0.0
-                        )
-                        if not value:
-                            continue
-                    elif entry.get("status") != Status.SUCCEEDED.value:
-                        # Shedding can interrupt a process before it initializes CUDA.
-                        continue
+                if capped:
+                    value = max(value or 0.0, entry.get(floor_key) or 0.0)
                 model.record(
                     entry.get("run_id"),
                     value,
-                    capped=entry.get(
-                        "capped" if field == "peak_kb" else "gpu_capped", False
-                    ),
+                    capped=capped,
+                    lower_bound_only=host and not completed,
                 )
             self._peak_models[key] = model
         return model.estimate(run_id)

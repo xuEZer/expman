@@ -31,6 +31,15 @@ def test_capped_sample_has_one_finite_retry_bump():
     assert estimator.estimate("other") == 1200.0
 
 
+def test_low_censored_samples_cannot_lower_the_default_or_a_complete_peak():
+    estimator = LocalQuantileEstimator(rows([0, 0]), {"a": 0, "b": 1}, default=1024)
+    for _ in range(12):
+        estimator.record("a", 64, capped=True, lower_bound_only=True)
+    assert estimator.estimate("b") == 1024
+    estimator.record("b", 2048)
+    assert estimator.estimate("b") == 2048
+
+
 def test_zero_gpu_telemetry_is_a_real_sample_when_requested():
     indices = {"completed": 0, "pending": 1}
     estimator = LocalQuantileEstimator(

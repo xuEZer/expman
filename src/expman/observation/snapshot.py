@@ -381,17 +381,25 @@ def _publish_window(batch):
     """Capture the live state, including group completion and ETA, under one lock."""
     with batch._state_lock:
         scheduler = batch._scheduler
+        workers = {}
+        active = dict(batch.state.active_gpu)
+        if scheduler is not None:
+            for run_id, worker in scheduler.workers.copy().items():
+                if worker.has_exited():
+                    active.pop(run_id, None)
+                else:
+                    workers[run_id] = copy(worker)
         try:
-            completion = None if scheduler is None else scheduler.stages.completion()
+            completion = (
+                None if scheduler is None else scheduler.stages.completion(active)
+            )
         except Exception:
             completion = None
         return {
-            "workers": {}
-            if scheduler is None
-            else {run_id: copy(worker) for run_id, worker in scheduler.workers.items()},
+            "workers": workers,
             "sampled_at": perf_counter(),
             "queue": set(batch.state.queue),
-            "active": dict(batch.state.active_gpu),
+            "active": active,
             "progress": dict(batch.state.stage_progress),
             "history": list(batch.state.stage_history),
             "marks": list(batch.state.session_marks),
