@@ -5,7 +5,7 @@
   border-radius: 12px;
   background: var(--panel);
 }
-.plot-axes, .plot-filters:not([hidden]) {
+.plot-axes, .plot-curve {
   display: grid;
   grid-template-columns: var(--axis-width) minmax(0, 1fr);
   gap: 14px 24px;
@@ -13,7 +13,7 @@
 }
 .plot-controls fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .plot-controls legend { padding: 0; }
-.plot-axis-x > label, .plot-axis-y > legend, #plot-filter-title {
+.plot-axis-x > label, .plot-axis-y > legend {
   display: block;
   margin: 0 0 6px;
   font-size: 12px;
@@ -72,27 +72,33 @@
   color: var(--text);
 }
 .plot-filters {
-  border-top: 1px solid var(--border); border-radius: 0 0 12px 12px;
+  border-radius: 0 0 12px 12px;
   background: color-mix(in srgb, var(--panel-2) 48%, var(--panel));
 }
-#plot-filter-title { margin: 0; }
-#plot-values { display: flex; flex-wrap: wrap; align-items: start; gap: 12px 24px; }
-#plot-values fieldset { max-width: 100%; }
-#plot-values legend {
+.plot-curve { border-top: 1px solid var(--border); }
+.plot-curve-heading { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; align-self: start; }
+.plot-curve h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.plot-curve:only-child .plot-remove-curve { display: none; }
+.plot-remove-curve { padding: 2px 6px; background: transparent; border-color: transparent; color: var(--muted); }
+.plot-remove-curve:hover { color: var(--danger); }
+#plot-add-curve { margin: 0 18px 14px; }
+.plot-values { display: flex; flex-wrap: wrap; align-items: start; gap: 12px 24px; }
+.plot-values fieldset { max-width: 100%; }
+.plot-values legend {
   max-width: 100%; margin-bottom: 5px;
   font: 12px/1.6 ui-monospace, monospace; overflow-wrap: anywhere;
 }
-#plot-values .plot-checks { gap: 3px; }
-#plot-values label {
+.plot-values .plot-checks { gap: 3px; }
+.plot-values label {
   min-height: 26px; gap: 5px; padding: 2px 7px; border-radius: 5px;
   border-color: transparent; font-variant-numeric: tabular-nums;
 }
-#plot-values label:has(:checked) { color: var(--text); background: var(--track); }
-#plot-values input { width: 9px; height: 9px; border-radius: 2px; }
-#plot-values input:checked { background: transparent; color: var(--text); }
+.plot-values label:has(:checked) { color: var(--text); background: var(--track); }
+.plot-values input { width: 9px; height: 9px; border-radius: 2px; }
+.plot-values input:checked { background: transparent; color: var(--text); }
 .plot-checks label:hover { color: var(--text); border-color: var(--faint); }
-#plot-values label:hover { border-color: var(--faint); }
-.plot-select select:focus-visible, .plot-checks label:has(:focus-visible) {
+.plot-values label:hover { border-color: var(--faint); }
+.plot-controls button:focus-visible, .plot-select select:focus-visible, .plot-checks label:has(:focus-visible) {
   outline: 2px solid var(--actual); outline-offset: 2px;
 }
 @media (forced-colors: active) {
@@ -110,10 +116,11 @@
   font-size: 12px; color: var(--muted); overflow-wrap: anywhere;
 }
 .plot-legend > span { display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; }
-.plot-legend i { display: inline-block; width: 14px; flex: none; height: 3px; align-self: center; }
+.plot-legend svg { flex: none; align-self: center; }
 @media (max-width: 650px) {
-  .plot-axes, .plot-filters:not([hidden]) { grid-template-columns: minmax(0, 1fr); padding: 12px 14px; }
-  .plot-filters:not([hidden]) { row-gap: 8px; }
-  #plot-values { column-gap: 16px; }
+  .plot-axes, .plot-curve { grid-template-columns: minmax(0, 1fr); padding: 12px 14px; }
+  .plot-curve { row-gap: 8px; }
+  #plot-add-curve { margin: 0 14px 12px; }
+  .plot-values { column-gap: 16px; }
   .plot-figure { padding: 6px; }
 }

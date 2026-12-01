@@ -43,15 +43,19 @@ function setPlotChoice(choices, id, defaults, value, checked) {
 function createPlotPanel(panel, batchId) {
   const xAxis = panel.querySelector("#plot-x");
   const yAxis = panel.querySelector("#plot-y");
-  const filters = panel.querySelector("#plot-values");
   const filterField = panel.querySelector(".plot-filters");
+  const curveList = panel.querySelector("#plot-curves");
+  const curveTemplate = panel.querySelector("#plot-curve-template");
+  const addButton = panel.querySelector("#plot-add-curve");
   const output = panel.querySelector("#plot-output");
   const message = panel.querySelector("#plot-message");
   const metricChoices = new Map();
   const defaultMetrics = new Map();
-  const selections = new Map();
+  const curves = [];
+  let nextCurveId = 1;
+  let dimensions = [];
   let data, loaded, pending, running, manualX, analysis;
-  let axesKey, yKey, filterKey;
+  let axesKey, yKey;
   let failed = false;
 
   function showMessage(text) {
@@ -76,13 +80,28 @@ function createPlotPanel(panel, batchId) {
     xAxis.disabled = !choices.length;
   }
 
-  function syncFilters(dimensions) {
-    // Encoding the type keeps explicit null and an absent YAML field distinct.
-    const valueKey = v => JSON.stringify([typeof v, v]);
-    const key = JSON.stringify(dimensions.map(d => [d.id, d.label, d.values.map(valueKey)]));
-    filterField.hidden = !dimensions.length;
-    if (filterKey === key) return;
-    filterKey = key;
+  function addCurve() {
+    const id = nextCurveId++;
+    const row = curveTemplate.content.firstElementChild.cloneNode(true);
+    const title = row.querySelector("h2");
+    title.id = "plot-curve-" + id;
+    title.textContent = "曲线 " + id;
+    row.setAttribute("aria-labelledby", title.id);
+    const remove = row.querySelector("button");
+    remove.setAttribute("aria-label", "移除曲线 " + id);
+    const curve = {id, selections: new Map(), filters: row.querySelector(".plot-values")};
+    remove.onclick = () => {
+      curves.splice(curves.indexOf(curve), 1);
+      row.remove();
+      addButton.focus();
+      draw();
+    };
+    curves.push(curve);
+    curveList.append(row);
+    return curve;
+  }
+
+  function syncFilters({filters, selections}, valueKey) {
     const focus = filters.contains(document.activeElement) ? document.activeElement : null;
     filters.replaceChildren();
     for (const {id, label, values} of dimensions) {
@@ -106,6 +125,21 @@ function createPlotPanel(panel, batchId) {
     }
   }
 
+  function updateFilters() {
+    dimensions = plotControls(analysis, selectedMetrics());
+    filterField.hidden = !dimensions.length;
+    // Encoding the type keeps explicit null and an absent YAML field distinct.
+    const valueKey = v => JSON.stringify([typeof v, v]);
+    const key = JSON.stringify(dimensions.map(d => [d.id, d.label, d.values.map(valueKey)]));
+    for (const curve of curves) {
+      if (curve.filterKey !== key) {
+        syncFilters(curve, valueKey);
+        curve.filterKey = key;
+      }
+    }
+    draw();
+  }
+
   function selectedMetrics() {
     const ids = analysis.metrics.map(col => col.id);
     const saved = metricChoices.get(xAxis.value);
@@ -117,7 +151,6 @@ function createPlotPanel(panel, batchId) {
 
   function draw() {
     const ys = selectedMetrics();
-    syncFilters(plotControls(analysis, ys));
     if (!ys.length) {
       output.replaceChildren();
       showMessage(analysis.metrics.length ? "请选择 Y 轴指标。" :
@@ -125,7 +158,8 @@ function createPlotPanel(panel, batchId) {
       return;
     }
     showMessage("");
-    output.replaceChildren(renderPlot(buildPlot(analysis, ys, selections), output.clientWidth - 30));
+    const chart = buildPlot(analysis, ys, dimensions.length ? curves : curves.slice(0, 1), dimensions);
+    output.replaceChildren(renderPlot(chart, output.clientWidth - 30));
   }
 
   function updateChart() {
@@ -151,12 +185,12 @@ function createPlotPanel(panel, batchId) {
         const input = plotCheckbox(yAxis, labels.get(id), id, selected.has(id), checked => {
           manualX = x;
           setPlotChoice(metricChoices, x, selectedMetrics(), id, checked);
-          draw();
+          updateFilters();
         }, plotSeriesColor(index));
         if (focus === id) input.focus();
       }
     }
-    draw();
+    updateFilters();
   }
 
   async function refresh(isRunning, force = false) {
@@ -209,6 +243,12 @@ function createPlotPanel(panel, batchId) {
     manualX = xAxis.value;
     updateChart();
     if (!analysis || failed || (pending && pending.url !== query().url)) refresh(running);
+  };
+  addCurve();
+  addButton.onclick = () => {
+    const curve = addCurve();
+    updateFilters();
+    curve.filters.querySelector("input")?.focus();
   };
   return refresh;
 }

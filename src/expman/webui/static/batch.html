@@ -30,10 +30,19 @@
           <div id="plot-y" class="plot-checks"></div>
         </fieldset>
       </div>
-      <section class="plot-filters" aria-labelledby="plot-filter-title" hidden>
-        <h2 id="plot-filter-title">变量控制</h2>
-        <div id="plot-values"></div>
-      </section>
+      <div class="plot-filters" hidden>
+        <div id="plot-curves"></div>
+        <template id="plot-curve-template">
+          <section class="plot-curve">
+            <div class="plot-curve-heading">
+              <h2></h2>
+              <button type="button" class="plot-remove-curve">移除</button>
+            </div>
+            <div class="plot-values"></div>
+          </section>
+        </template>
+        <button type="button" id="plot-add-curve">添加曲线</button>
+      </div>
     </div>
     <p id="plot-message" role="status" hidden></p>
     <div id="plot-output"></div>

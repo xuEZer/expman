@@ -175,38 +175,42 @@ function plotPoint(x, values, allowError) {
   return {x, y: scale * mean, deviation: allowError ? scale * Math.sqrt(squared / (values.length - 1)) : null, n: values.length};
 }
 
-function buildPlot(analysis, yIds, selections = new Map()) {
+function plotPoints(tracks, metricX, allowError, compareX) {
+  const first = tracks[0];
+  if (metricX && tracks.every(track => track === first || (track.length === first.length &&
+    track.every(([x, y], i) => x === first[i][0] && y === first[i][1])))) {
+    // Keep reversals and loops in a single observed trajectory.
+    return first.map(([x, y]) => ({x, y, deviation: null, n: tracks.length}));
+  }
+  const buckets = new Map();
+  for (const track of tracks) {
+    for (const [x, y] of track) {
+      if (!buckets.has(x)) buckets.set(x, []);
+      buckets.get(x).push(y);
+    }
+  }
+  return Array.from(buckets, ([x, ys]) => plotPoint(x, ys, allowError)).sort(compareX);
+}
+
+function buildPlot(analysis, yIds, curves, controls = plotControls(analysis, yIds)) {
   const {rows, metrics, labels, xId, stepX, metricX, categories} = analysis;
-  const controls = plotControls(analysis, yIds);
   const numericX = categories.every(Number.isFinite);
   const order = new Map(categories.map((v, i) => [v, i]));
+  const compareX = numericX ? (a, b) => a.x - b.x : (a, b) => order.get(a.x) - order.get(b.x);
   const series = [];
-  for (const [color, metric] of metrics.entries()) {
-    if (!yIds.includes(metric.id)) continue;
-    const tracks = analysis.tracks.get(metric.id).filter((points, run) => points.length && controls.every(col =>
-      !selections.has(col.id) || selections.get(col.id).has(rows[run][col.id])));
-    if (!tracks.length) continue;
-    const first = tracks[0];
-    let points;
-    if (metricX && tracks.every(track => track === first || (track.length === first.length &&
-      track.every(([x, y], i) => x === first[i][0] && y === first[i][1])))) {
-      // Keep reversals and loops in a single observed trajectory.
-      points = first.map(([x, y]) => ({x, y, deviation: null, n: tracks.length}));
-    } else {
-      const buckets = new Map();
-      for (const track of tracks) {
-        for (const [x, y] of track) {
-          if (!buckets.has(x)) buckets.set(x, []);
-          buckets.get(x).push(y);
-        }
-      }
+  for (const {id, selections} of curves) {
+    const matches = rows.map(row => controls.every(col =>
+      !selections.has(col.id) || selections.get(col.id).has(row[col.id])));
+    const multiple = controls.filter(col =>
+      col.values.filter(value => !selections.has(col.id) || selections.get(col.id).has(value)).length > 1);
+    for (const [color, metric] of metrics.entries()) {
+      if (!yIds.includes(metric.id)) continue;
+      const tracks = analysis.tracks.get(metric.id).filter((track, run) => matches[run] && track.length);
+      if (!tracks.length) continue;
       const relevant = metricControls(analysis, metric.id);
-      const multiple = controls.some(col => relevant.has(col.id) &&
-        col.values.filter(value => !selections.has(col.id) || selections.get(col.id).has(value)).length > 1);
-      points = Array.from(buckets, ([x, ys]) => plotPoint(x, ys, multiple));
-      points.sort(numericX ? (a, b) => a.x - b.x : (a, b) => order.get(a.x) - order.get(b.x));
+      const points = plotPoints(tracks, metricX, multiple.some(col => relevant.has(col.id)), compareX);
+      series.push({label: `曲线 ${id} · ${labels.get(metric.id)}`, color, curveId: id, points});
     }
-    series.push({label: labels.get(metric.id), color, points});
   }
   return {series, numericX, stepX, categories, xLabel: stepX ? "step" : labels.get(xId),
     yLabel: yIds.filter(id => analysis.tracks.has(id)).map(id => labels.get(id)).join(" / ")};
@@ -308,10 +312,16 @@ function renderPlot(chart, availableWidth = 800) {
 
   chart.series.forEach(line => {
     const color = plotSeriesColor(line.color);
+    const dash = ["none", "7 4", "2 3", "8 3 2 3"][line.curveId - 1] || `${line.curveId} 3 1 3`;
+    function marker(parent, x, y) {
+      if (line.curveId % 3 === 2) return element(parent, "rect", {x: x - 2.5, y: y - 2.5, width: 5, height: 5});
+      if (line.curveId % 3 === 0) return element(parent, "path", {d: `M${x} ${y - 3.5}l3.5 6h-7z`});
+      return element(parent, "circle", {cx: x, cy: y, r: 3});
+    }
     const layer = element(svg, "g", {stroke: color, fill: color});
     if (line.points.length > 1) {
       element(layer, "polyline", {points: line.points.map(p => xPixel(p.x) + "," + yPixel(p.y)).join(" "),
-        fill: "none", "stroke-width": 2, "stroke-linejoin": "round"});
+        fill: "none", "stroke-width": 2, "stroke-linejoin": "round", "stroke-dasharray": dash});
     }
     // The line retains every vertex; draw individual markers only on sparse curves.
     const dense = line.points.length > 500;
@@ -324,16 +334,18 @@ function renderPlot(chart, availableWidth = 800) {
           'M' + (px - 4) + ',' + high + 'h8M' + (px - 4) + ',' + low + 'h8');
       }
       if (!dense) {
-        const dot = element(layer, "circle", {cx: px, cy: py, r: 3});
+        const dot = marker(layer, px, py);
         element(dot, "title", {}, line.label + "\n" + chart.xLabel + " = " + plotLabel(x) + "\n" + y
           + (deviation === null ? "" : " ± " + Number(deviation.toPrecision(5)) + " (n=" + n + ")"));
       }
     }
     if (bars.length) element(layer, "path", {d: bars.join(" "), fill: "none", "stroke-width": 1.3});
     const item = document.createElement("span");
-    const swatch = document.createElement("i");
-    swatch.style.backgroundColor = color;
-    item.append(swatch, line.label);
+    const swatch = element(item, "svg", {width: 30, height: 12, viewBox: "0 0 30 12",
+      stroke: color, fill: color, "aria-hidden": "true"});
+    element(swatch, "line", {x1: 0, y1: 6, x2: 30, y2: 6, "stroke-width": 2, "stroke-dasharray": dash});
+    marker(swatch, 15, 6);
+    item.append(line.label);
     legend.append(item);
   });
   figure.append(legend);

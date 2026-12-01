@@ -14,8 +14,9 @@ def analyze(data, x, expression):
     const axis = analyzePlotAxis(data, x);
     const metrics = axis.metrics.map(col => col.id);
     const controls = ys => plotControls(axis, ys).map(col => [col.id, col.values.map(plotLabel)]);
-    const plot = (ys, choices = []) => buildPlot(axis, ys,
-      new Map(choices.map(([id, values]) => [id, new Set(values)]))).series.map(line => line.points);
+    const curve = (id, choices = []) => ({id, selections:
+      new Map(choices.map(([variable, values]) => [variable, new Set(values)]))});
+    const plot = (ys, choices = []) => buildPlot(axis, ys, [curve(1, choices)]).series.map(line => line.points);
     """
         + f"process.stdout.write(JSON.stringify({expression}));"
     )
@@ -34,7 +35,7 @@ def columns(*names):
     return [{"id": name, "label": name} for name in names]
 
 
-def test_each_metric_has_one_filtered_curve_and_only_relevant_configuration_controls():
+def test_curves_filter_the_same_metrics_and_compute_error_bars_independently():
     metrics = columns("loss", "time", "fixed")
     for col, axes in zip(metrics, [["lr", "seed"], ["lr", "size"], []], strict=True):
         col["depends_on"] = axes
@@ -55,21 +56,30 @@ def test_each_metric_has_one_filtered_curve_and_only_relevant_configuration_cont
         {"variables": columns("lr", "seed", "size"), "metrics": metrics, "rows": rows},
         "lr",
         """({metrics, loss:controls(["loss"]), both:controls(metrics),
-        curves:plot(metrics), fixed:plot(metrics, [["seed",[1]], ["size",[20]]]),
-        empty:plot(metrics, [["size",[]]])})""",
+        lines:buildPlot(axis, metrics, [
+          curve(1), curve(2, [["size",[]]]), curve(3, [["seed",[1]], ["size",[20]]])
+        ]).series})""",
     )
     assert result["metrics"] == ["loss", "time"]
     assert result["loss"] == [["seed", ["0", "1"]]]
     assert result["both"] == [*result["loss"], ["size", ["10", "20"]]]
-    loss, time = result["curves"]
+    lines = result["lines"]
+    assert [line["label"] for line in lines] == [
+        "曲线 1 · loss",
+        "曲线 1 · time",
+        "曲线 3 · loss",
+        "曲线 3 · time",
+    ]
+    assert [line["color"] for line in lines] == [0, 1, 0, 1]
+    loss, time, fixed_loss, fixed_time = (line["points"] for line in lines)
     assert loss == [
         {"x": 1, "y": 2, "deviation": pytest.approx((4 / 3) ** 0.5), "n": 4},
         {"x": 2, "y": 4, "deviation": None, "n": 4},
     ]
     assert [p["y"] for p in time] == pytest.approx([16, 17])
-    assert [[p["y"] for p in curve] for curve in result["fixed"]] == [[3, 4], [21, 22]]
-    assert all(p["deviation"] is None for curve in result["fixed"] for p in curve)
-    assert result["empty"] == []
+    assert [p["y"] for p in fixed_loss] == [3, 4]
+    assert [p["y"] for p in fixed_time] == [21, 22]
+    assert all(p["deviation"] is None for p in [*fixed_loss, *fixed_time])
 
 
 def test_step_requires_within_run_variation_and_preserves_confounded_controls():
